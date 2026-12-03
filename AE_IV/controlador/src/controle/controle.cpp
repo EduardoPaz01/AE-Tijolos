@@ -1,7 +1,25 @@
 #include "controle.hpp"
+#include <mutex>
 
 uint16_t ultimo_ciclo = 0;
 uint16_t ciclo_atual = 0;
+
+// ---------------------------------------------------------------------
+// Estado do processo e entrega de receitas (servidor web -> tarefa de controle)
+// ---------------------------------------------------------------------
+// O servidor web roda em um core e a tarefa de controle no outro. Para não
+// mexer no vetor "receita" enquanto o controle o lê, a rota /receita só
+// deposita a nova receita em "pendente" (protegida por mutex); quem a aplica
+// é a própria tarefa de controle, em aplicarReceitaPendente().
+volatile bool processo_ativo = false;          // false = forno em repouso (resistência desligada)
+unsigned long long id_receita_ativa = 0;       // idReceita (banco) da receita em execução
+
+static std::mutex mtx_receita;
+static volatile bool receita_nova = false;
+static std::vector<Ponto> receita_pendente;
+static unsigned long long ensaio_pendente = 0;
+static unsigned long long receita_id_pendente = 0;
+static String api_pendente;
 
 void agendarReceita(std::vector<Ponto>& nova, unsigned long long idReceita,
                     unsigned long long idEnsaio, const String& apiBase) {
@@ -71,6 +89,12 @@ static void enviarMedidaAoBanco(uint32_t tempo_processo_s, float temperatura_ref
 }
 
 void loop_controle(const std::vector<Ponto>& receita) {
+  // Sem receita em execução: forno em repouso, resistência desligada
+  if (!processo_ativo || receita.size() < 2) {
+    digitalWrite(PINO_RESISTENCIA, LOW);
+    return;
+  }
+
   float temperatura = 20.0f; //ler_ADC();
   float ref_r = ref;
 
@@ -151,6 +175,13 @@ void loop_controle(const std::vector<Ponto>& receita) {
                   (unsigned long)tempo_processo,
                   temperatura_ultima_medida);
     enviarMedidaAoBanco(tempo_processo, temperatura_ultima_medida);
+  }
+
+  // Passou do último ponto: o resfriamento não é parametrizado, então desliga
+  // a resistência em vez de segurar a última temperatura indefinidamente.
+  if ((double)tempo_processo > receita.back().tempo) {
+    pararProcesso();
+    Serial.println("Receita concluida. Forno desligado.");
   }
 
   /* Máquina de estados (desativada no original)
