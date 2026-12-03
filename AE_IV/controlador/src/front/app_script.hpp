@@ -11,7 +11,13 @@ const char app_js[] PROGMEM = R"rawliteral(
  * 'http://localhost/banco-de-dados/' (com a barra final).
  */
 const CONFIG = {
-  API_BASE: 'http://172.21.99.67:81/'
+  API_BASE: (() => {
+    try {
+      const salvo = localStorage.getItem('apiBase');
+      if (salvo) return salvo;
+    } catch (_) {}
+    return 'http://172.21.99.67:81/'; // <-- IP do PC com o Laragon
+  })()
 };
 
 /**
