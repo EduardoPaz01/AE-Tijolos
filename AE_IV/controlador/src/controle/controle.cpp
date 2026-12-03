@@ -3,6 +3,51 @@
 uint16_t ultimo_ciclo = 0;
 uint16_t ciclo_atual = 0;
 
+void agendarReceita(std::vector<Ponto>& nova, unsigned long long idReceita,
+                    unsigned long long idEnsaio, const String& apiBase) {
+  std::lock_guard<std::mutex> lock(mtx_receita);
+  receita_pendente.swap(nova);                 // "nova" fica com o conteúdo antigo
+  receita_id_pendente = idReceita;
+  ensaio_pendente = idEnsaio;
+  api_pendente = apiBase;
+  receita_nova = true;
+}
+
+// Chamar a cada volta da tarefa de controle, ANTES de loop_controle().
+void aplicarReceitaPendente() {
+  if (!receita_nova) return;
+
+  {
+    std::lock_guard<std::mutex> lock(mtx_receita);
+    receita.swap(receita_pendente);
+    id_receita_ativa = receita_id_pendente;
+    id_ensaio_medidas = ensaio_pendente;
+    api_base_medidas = api_pendente;
+    receita_nova = false;
+  }
+
+  // Zera o controlador para começar a nova receita do zero
+  liga = 0;                                    // força o bloco de inicialização de loop_controle()
+  segmento_atual = -1;
+  ref = receita.empty() ? 0.0f : receita[0].temperatura;
+  u = 0; u_anterior = 0; e = 0; e_anterior = 0;
+  alternativa_controle = true;                 // modo rampa
+  tempo_ultima_medida_s = (decltype(tempo_ultima_medida_s))-1;  // garante a amostra em t = 0
+  envio_medidas_ativo = (id_ensaio_medidas > 0 && api_base_medidas.length() > 0);
+  processo_ativo = true;
+
+  Serial.printf("Nova receita aplicada: idReceita=%llu idEnsaio=%llu pontos=%u\n",
+                id_receita_ativa, (unsigned long long)id_ensaio_medidas, (unsigned)receita.size());
+}
+
+// Para o processo (rota /parar ou fim da receita)
+void pararProcesso() {
+  processo_ativo = false;
+  envio_medidas_ativo = false;
+  liga = 0;
+  digitalWrite(PINO_RESISTENCIA, LOW);
+}
+
 static void enviarMedidaAoBanco(uint32_t tempo_processo_s, float temperatura_ref) {
   if (!envio_medidas_ativo || id_ensaio_medidas == 0 || api_base_medidas.length() == 0) return;
   if (WiFi.status() != WL_CONNECTED) return;
