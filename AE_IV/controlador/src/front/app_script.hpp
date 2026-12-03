@@ -134,12 +134,16 @@ const DatabaseAdapter = {
     return { idEnsaio: data.idEnsaio };
   },
 
-  async startMeasurementUpload(idEnsaio) {
-    const r = await fetch('/medida-iniciar', {
+  // POST /receita (ESP32) -> entrega a receita ao controlador e inicia o processo.
+  // pontos = "tempo_s,temperatura;tempo_s,temperatura;..." (o primeiro é o P0, em t = 0)
+  async sendRecipeToController(idReceita, idEnsaio, pontos) {
+    const r = await fetch('/receita', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: 'idEnsaio=' + encodeURIComponent(idEnsaio) +
-            '&apiBase=' + encodeURIComponent(CONFIG.API_BASE)
+      body: 'idReceita=' + encodeURIComponent(idReceita) +
+            '&idEnsaio=' + encodeURIComponent(idEnsaio) +
+            '&apiBase=' + encodeURIComponent(CONFIG.API_BASE) +
+            '&pontos=' + encodeURIComponent(pontos)
     });
     if (!r.ok) throw new Error((await r.text()) || ('HTTP ' + r.status));
   },
@@ -230,8 +234,13 @@ let appState = {
   nextId: 1,
   finalized: false,
   started: false,
-  source: null // 'custom' | id da receita | 'db:<idReceita>' (carregada do banco)
+  source: null, // 'custom' | id da receita | 'db:<idReceita>' (carregada do banco)
+  recipeName: null, // título da receita (aparece no gráfico em tempo real)
+  exported: false   // true depois que a receita foi enviada ao controlador
 };
+
+// Processo que ESTA página mandou o ESP32 executar (sobrevive à saída da tela do builder)
+let activeProcess = null; // { idReceita, idEnsaio, nome }
 let currentScreen = 'login';
 
 const UI = {
@@ -366,7 +375,7 @@ async function goHome() {
 }
 
 function resetLocalState() {
-  appState = { currentAssayId: null, currentExecutionId: null, p0Value: null, p0DbId: null, segments: [], nextId: 1, finalized: false, started: false, source: null };
+  appState = { currentAssayId: null, currentExecutionId: null, p0Value: null, p0DbId: null, segments: [], nextId: 1, finalized: false, started: false, source: null, recipeName: null, exported: false };
   UI.nextTempInput.value = '';
   UI.nextTempInput.disabled = false;
   UI.tempWarning.style.display = 'none';
@@ -394,6 +403,7 @@ async function enterCustom() {
     appState.p0Value = null;
     appState.started = true;
     appState.source = 'custom';
+    appState.recipeName = titulo;
 
     UI.subText.textContent = 'Digite a temperatura inicial do forno e depois adicione os pontos da curva.';
     renderSegments();
@@ -424,6 +434,7 @@ async function selectRecipe(recipeId) {
     appState.p0Value = 0;
     appState.started = true;
     appState.source = recipe.id;
+    appState.recipeName = recipe.name;
 
     let cum = 0;
     for (const pt of recipe.points) {
@@ -528,6 +539,7 @@ function loadSavedIntoBuilder(idReceita, pontosValidos, receitasValidas) {
   appState.currentAssayId = idReceita;
   appState.started = true;
   appState.source = 'db:' + idReceita;
+  appState.recipeName = receita ? receita.titulo : ('Receita ' + idReceita);
 
   // Se a receita tem ponto inicial (nOrdem 0 / tempo 0), ele é o P0; receitas antigas partem de 0°C.
   let pontosCurva = meusPontos.slice();
@@ -700,6 +712,7 @@ async function clearPoints() {
     appState.p0Value = null;
     appState.started = true;
     appState.source = source;
+    appState.recipeName = titulo;
 
     UI.subText.textContent = 'Digite a temperatura inicial do forno e depois adicione os pontos da curva.';
     renderSegments();
@@ -852,24 +865,6 @@ UI.finishBtn.addEventListener('click', async () => {
     return;
   }
 
-  if (!appState.currentAssayId || !session.idUsuario) {
-    flashHint('⚠ Salve a receita e faça login antes de iniciar o ensaio.', true);
-    return;
-  }
-
-  try {
-    const exec = await DatabaseAdapter.createExecution(
-      appState.currentAssayId,
-      session.idUsuario,
-      'Ensaio da receita ' + appState.currentAssayId
-    );
-    appState.currentExecutionId = exec.idEnsaio;
-    await DatabaseAdapter.startMeasurementUpload(exec.idEnsaio);
-  } catch (e) {
-    flashHint('⚠ Não foi possível iniciar o ensaio: ' + e.message, true);
-    return;
-  }
-
   appState.finalized = true;
   UI.addBtn.style.display = 'none';
   UI.finishBtn.style.display = 'none';
@@ -878,6 +873,7 @@ UI.finishBtn.addEventListener('click', async () => {
   UI.finalCount.textContent = appState.segments.length;
 
   UI.mainBtn.disabled = false;
+  appState.exported = false;
   UI.mainBtn.textContent = 'Exportar Receita ao CLP →';
   UI.hintText.textContent = 'Curva confirmada. O resfriamento no final não entra na conta, porque depende do forno.';
 
@@ -887,6 +883,7 @@ UI.finishBtn.addEventListener('click', async () => {
 
 UI.editBtn.addEventListener('click', () => {
   appState.finalized = false;
+  appState.exported = false;
   UI.addBtn.style.display = 'flex';
   UI.finishBtn.style.display = 'flex';
   UI.nextTempInput.disabled = false;
@@ -1131,6 +1128,78 @@ function drawResponsiveChart() {
   }
 }
 
+// ==================== EXPORTAR RECEITA AO CLP (ESP32) ====================
+// Monta "tempo_s,temperatura;..." a partir da curva. Na tela cada ponto guarda a DURAÇÃO (min)
+// até ele; o controlador quer o tempo ACUMULADO em segundos, com o P0 em t = 0.
+function buildReceitaPontos() {
+  const p0 = appState.p0Value ?? 0;
+  const pontos = ['0,' + p0];
+  let cum = 0, ultimoT = 0;
+  for (const seg of appState.segments) {
+    if (seg.duration === null || isNaN(seg.duration) || seg.duration <= 0) return null;
+    cum += seg.duration;
+    const t = Math.round(cum * 60);
+    if (t <= ultimoT) return null; // tempos precisam ser estritamente crescentes
+    ultimoT = t;
+    pontos.push(t + ',' + seg.temp);
+  }
+  return pontos.length >= 2 ? pontos.join(';') : null;
+}
+
+async function exportToCLP() {
+  // Já enviada: o botão vira atalho para acompanhar o processo
+  if (appState.exported) { openLive(); return; }
+
+  if (!appState.finalized) return;
+  if (!appState.currentAssayId || !session.idUsuario) {
+    flashHint('⚠ Faça login e salve a receita antes de exportar.', true);
+    return;
+  }
+  const pontos = buildReceitaPontos();
+  if (!pontos) {
+    flashHint('⚠ Curva inválida: confira as durações (cada ponto precisa de pelo menos 1 segundo).', true);
+    return;
+  }
+
+  const textoOriginal = UI.mainBtn.textContent;
+  let enviado = false;
+  UI.mainBtn.disabled = true;
+  UI.mainBtn.textContent = 'ENVIANDO...';
+
+  try {
+    // Se o forno já estiver rodando outra receita, pede confirmação antes de substituir
+    try {
+      const r = await fetch('/temperatura', { cache: 'no-store' });
+      if (r.ok) {
+        const j = await r.json();
+        if (j.ativo && !confirm('Já existe uma receita em andamento no forno. Deseja substituí-la por esta?')) return;
+      }
+    } catch (_) { /* se não conseguir consultar, o envio abaixo mostra o erro real */ }
+
+    const nome = appState.recipeName || ('Receita ' + appState.currentAssayId);
+    const exec = await DatabaseAdapter.createExecution(appState.currentAssayId, session.idUsuario, 'Ensaio da receita ' + appState.currentAssayId);
+    appState.currentExecutionId = exec.idEnsaio;
+
+    await DatabaseAdapter.sendRecipeToController(appState.currentAssayId, exec.idEnsaio, pontos);
+
+    activeProcess = { idReceita: appState.currentAssayId, idEnsaio: exec.idEnsaio, nome };
+    recipeNameCache[String(appState.currentAssayId)] = nome;
+    appState.exported = true;
+    enviado = true;
+    UI.mainBtn.disabled = false;
+    UI.mainBtn.textContent = 'Processo iniciado — acompanhar gráfico →';
+    UI.hintText.style.color = 'var(--ok)';
+    UI.hintText.textContent = '✓ Receita enviada ao controlador. O forno já está executando a curva.';
+  } catch (e) {
+    flashHint('⚠ Não foi possível enviar ao controlador: ' + e.message, true);
+  } finally {
+    if (!enviado) {
+      UI.mainBtn.disabled = false;
+      UI.mainBtn.textContent = textoOriginal;
+    }
+  }
+}
+
 // ==================== EXPORTAÇÃO — DADOS DA CURVA (BUILDER) EM PDF ====================
 function setExportStatus(el, msg, kind) {
   el.textContent = msg || '';
@@ -1243,17 +1312,21 @@ async function exportBuilderDataToPDF() {
 /**
  * A página é servida pelo próprio ESP32, então as chamadas usam caminhos relativos
  * (mesma origem, sem IP e sem CORS):
- *   GET  /temperatura   ->   {"temperatura": 123.4}
+ *   GET  /temperatura   ->   {"temperatura":123.4,"tempo":42,"ativo":true,"idReceita":7,"idEnsaio":12}
  *   POST /cor  (cor=vermelho|verde|azul|amarelo|ciano|magenta|branco|desligado)
  *        -> troca a cor do LED RGB nativo do ESP32-S3
  */
-const ESP_CONFIG = { PATH: '/temperatura', INTERVAL_MS: 1000, MAX_POINTS: 600 };
-const live = { timer: null, running: false, data: [], t0: null, busy: false };
+const ESP_CONFIG = { PATH: '/temperatura', INTERVAL_MS: 1000, MAX_POINTS: 43200 }; // até 12 h a 1 leitura/s
+const live = { timer: null, running: false, data: [], t0: null, busy: false, idEnsaio: null };
+const recipeNameCache = {};
+let lastNameFetch = 0;
 const LUI = {
   corSelect: document.getElementById('corSelect'),
   corBtn: document.getElementById('corSetBtn'),
   corStatus: document.getElementById('corStatus'),
   clear: document.getElementById('liveClearBtn'),
+  stop: document.getElementById('liveStopBtn'),
+  recipe: document.getElementById('liveRecipe'),
   status: document.getElementById('liveStatus'),
   now: document.getElementById('liveNow'),
   max: document.getElementById('liveMax'),
@@ -1286,6 +1359,38 @@ async function setCor() {
   }
 }
 
+// Banner com o nome da receita capturada (ou aviso de que não há nenhuma em andamento)
+function setLiveRecipe(nome) {
+  const el = LUI.recipe;
+  if (nome) {
+    el.textContent = '🔥 Receita em andamento: ' + nome;
+    el.style.color = 'var(--amber)';
+    el.style.borderColor = 'var(--amber)';
+  } else {
+    el.textContent = 'Nenhuma receita em andamento.';
+    el.style.color = 'var(--dim)';
+    el.style.borderColor = 'var(--dim)';
+  }
+  LUI.stop.disabled = !nome;
+}
+
+// Descobre o nome da receita a partir do idReceita informado pelo ESP32
+async function resolveRecipeName(idReceita) {
+  const key = String(idReceita);
+  if (activeProcess && String(activeProcess.idReceita) === key) return activeProcess.nome;
+  if (recipeNameCache[key]) return recipeNameCache[key];
+  if (Date.now() - lastNameFetch > 10000) { // no máx. 1 consulta ao banco a cada 10 s
+    lastNameFetch = Date.now();
+    try {
+      const lista = await DatabaseAdapter.listReceitas();
+      (Array.isArray(lista) ? lista : []).forEach(r => {
+        if (r && !r.error) recipeNameCache[String(r.idReceita)] = r.titulo || ('Receita #' + r.idReceita);
+      });
+    } catch (_) { /* banco fora do ar: usa o nome genérico abaixo */ }
+  }
+  return recipeNameCache[key] || ('Receita #' + key);
+}
+
 async function readEsp() {
   if (live.busy) return;
   live.busy = true;
@@ -1296,26 +1401,31 @@ async function readEsp() {
     clearTimeout(to);
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const j = await res.json();
-    let v = parseFloat(j.temperatura);
 
-    if (appState.currentExecutionId) {
-      try {
-        const medidas = await DatabaseAdapter.listMedidas(appState.currentExecutionId);
-        const validas = (Array.isArray(medidas) ? medidas : []).filter(m => m && !m.error);
-        if (validas.length) {
-          const ultima = validas[validas.length - 1];
-          v = parseFloat(ultima.temperaturaReferencia ?? ultima.temperaturaReal);
+    if (j.ativo === true) {
+      setLiveRecipe(await resolveRecipeName(j.idReceita));
+
+      // Processo novo (outro ensaio): recomeça o gráfico
+      if (live.idEnsaio !== j.idEnsaio) { live.data = []; live.idEnsaio = j.idEnsaio; }
+
+      const v = parseFloat(j.temperatura);
+      const t = Number(j.tempo); // segundos desde o início da receita
+      if (isNaN(v)) throw new Error('JSON sem o campo "temperatura"');
+
+      // t enorme = ainda não houve a primeira amostra (o ESP32 inicia o contador em -1)
+      if (isFinite(t) && t >= 0 && t < 1e9) {
+        if (live.data.length && t < live.data[live.data.length - 1].t) live.data = [];
+        const ultimo = live.data[live.data.length - 1];
+        if (!ultimo || t > ultimo.t) {
+          live.data.push({ t, v });
+          if (live.data.length > ESP_CONFIG.MAX_POINTS) live.data.shift();
         }
-      } catch (_) {
-        // Mantém a leitura direta do ESP32 caso o banco esteja temporariamente indisponível.
       }
+      setLiveStatus('Conectado ao ESP32 — recebendo leituras.', 'ok');
+    } else {
+      setLiveRecipe(null);
+      setLiveStatus('Conectado ao ESP32 — nenhuma receita em andamento.', 'ok');
     }
-
-    if (isNaN(v)) throw new Error('JSON sem o campo "temperatura"');
-    if (live.t0 === null) live.t0 = Date.now();
-    live.data.push({ t: (Date.now() - live.t0) / 1000, v });
-    if (live.data.length > ESP_CONFIG.MAX_POINTS) live.data.shift();
-    setLiveStatus('Conectado ao ESP32 — recebendo leituras.', 'ok');
     updateLiveInfo();
     drawLiveChart();
   } catch (e) {
@@ -1323,6 +1433,20 @@ async function readEsp() {
   } finally {
     live.busy = false;
   }
+}
+
+async function stopProcess() {
+  if (!confirm('Parar o processo e desligar a resistência do forno?')) return;
+  LUI.stop.disabled = true;
+  try {
+    const r = await fetch('/parar', { method: 'POST' });
+    if (!r.ok) throw new Error((await r.text()) || ('HTTP ' + r.status));
+    activeProcess = null;
+    setLiveStatus('Processo interrompido.', 'ok');
+  } catch (e) {
+    setLiveStatus('Falha ao parar o processo (' + e.message + ').', 'err');
+  }
+  readEsp();
 }
 
 function updateLiveInfo() {
@@ -1408,6 +1532,7 @@ function openLive() { showScreen('live'); drawLiveChart(); startLive(); }
 
 document.getElementById('goLiveBtn').addEventListener('click', openLive);
 LUI.clear.addEventListener('click', clearLive);
+LUI.stop.addEventListener('click', stopProcess);
 LUI.corBtn.addEventListener('click', setCor);
 window.addEventListener('resize', () => { if (currentScreen === 'live') drawLiveChart(); });
 
@@ -1439,6 +1564,7 @@ UI.nextTempInput.addEventListener('input', () => {
 });
 UI.restartBtn.addEventListener('click', clearPoints);
 UI.exportPdfBtn.addEventListener('click', exportBuilderDataToPDF);
+UI.mainBtn.addEventListener('click', exportToCLP);
 
 window.addEventListener('resize', () => {
   if (currentScreen === 'builder' && appState.started) drawResponsiveChart();

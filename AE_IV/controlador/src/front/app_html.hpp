@@ -104,7 +104,7 @@ const char app_html[] PROGMEM = R"rawliteral(
       <div class="recipes-inner">
         <p class="eyebrow">Termopar</p>
         <h1>Gráfico em Tempo Real</h1>
-        <p class="sub">Os dados vêm direto do ESP32, sem passar pelo banco. O gráfico vai sendo desenhado a cada leitura.</p>
+        <p class="sub">Os dados vêm direto do ESP32. O gráfico acompanha a receita em andamento, a cada leitura.</p>
 
         <div class="live-row">
           <select class="login-select" id="corSelect" style="max-width:200px;">
@@ -119,9 +119,11 @@ const char app_html[] PROGMEM = R"rawliteral(
           </select>
           <button class="recipe-btn" id="corSetBtn" style="margin-top:0;">Definir cor</button>
           <button class="export-btn" id="liveClearBtn">Limpar gráfico</button>
+          <button class="export-btn" id="liveStopBtn" disabled>■ Parar processo</button>
           <span class="export-status" id="corStatus"></span>
         </div>
         <div class="live-status" id="liveStatus">Conectando ao ESP32...</div>
+        <div class="live-recipe" id="liveRecipe" style="margin:10px 0;padding:10px 14px;border:1px solid var(--dim);border-radius:8px;font-weight:600;color:var(--dim);">Nenhuma receita em andamento.</div>
 
         <div class="live-value">
           <span>Temperatura atual<b id="liveNow">—</b></span>
