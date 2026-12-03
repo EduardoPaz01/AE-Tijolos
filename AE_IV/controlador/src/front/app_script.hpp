@@ -11,7 +11,7 @@ const char app_js[] PROGMEM = R"rawliteral(
  * 'http://localhost/banco-de-dados/' (com a barra final).
  */
 const CONFIG = {
-  API_BASE: 'http://localhost:81/'
+  API_BASE: 'http://172.21.99.67:81/'
 };
 
 /**
@@ -639,7 +639,7 @@ async function addSegment() {
 
   UI.addBtn.disabled = true;
   try {
-    if appState.p0Value === null) {
+    if (appState.p0Value === null) {
       // Primeiro valor digitado = temperatura inicial (P0). Gravada como Ponto nOrdem 0, tempo 0.
       const r0 = await DatabaseAdapter.createSegment(appState.currentAssayId, v, 0);
       await DatabaseAdapter.updateSegmentDuration(r0.dbId, 0);
