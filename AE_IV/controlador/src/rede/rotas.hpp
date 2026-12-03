@@ -36,4 +36,10 @@ void handleMedidaIniciar();
 // GET /temperatura -> referência ruidosa usada pelo processo
 void handleTemperatura();
 
+// POST /receita (idReceita, idEnsaio, apiBase, pontos) -> carrega e inicia a receita no controle
+void handleReceita();
+
+// POST /parar -> desliga a resistência e encerra o processo
+void handleParar();
+
 #endif // ROTAS_HPP
