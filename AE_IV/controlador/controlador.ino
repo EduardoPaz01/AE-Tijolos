@@ -58,6 +58,8 @@ void setup() {
   server.on("/esquecer", HTTP_POST, handleEsquecer);
   server.on("/temperatura", HTTP_GET, handleTemperatura);
   server.on("/medida-iniciar", HTTP_POST, handleMedidaIniciar);
+  server.on("/receita", HTTP_POST, handleReceita);
+  server.on("/parar", HTTP_POST, handleParar);
 
   // Detecção de portal cativo (Apple / Android / Windows)
   server.on("/hotspot-detect.html", HTTP_GET, handleCaptivePortalRedirect);
@@ -80,14 +82,14 @@ void setup() {
   alpha = kp * (1.0 + (T / (2.0 * ti)));
   beta  = kp * ((T / (2.0 * ti)) - 1.0);
 
-  // Receita: 0 -> 150°C (3,5°C/min), patamar de mesma duração, 150 -> 0°C
-  double t_rampa = TEMP_MAX_RECEITA / (TAXA_RAMPA_C_MIN / 60.0);   // segundos
-  receita = {
-    { 0.0,          0.0 },
-    { t_rampa,      TEMP_MAX_RECEITA },
-    { 2.0 * t_rampa, TEMP_MAX_RECEITA },
-    { 3.0 * t_rampa, 0.0 }
-  };
+  // Sem receita no boot: o forno fica em repouso (resistência desligada) até a
+  // página enviar uma receita pela rota POST /receita.
+  // (Rampa de teste antiga, desativada. Para usá-la de novo, descomente e chame
+  //  agendarReceita(...) ou atribua a "receita" e faça processo_ativo = true.)
+  // double t_rampa = TEMP_MAX_RECEITA / (TAXA_RAMPA_C_MIN / 60.0);
+  // receita = { {0.0, 0.0}, {t_rampa, TEMP_MAX_RECEITA}, {2.0*t_rampa, TEMP_MAX_RECEITA}, {3.0*t_rampa, 0.0} };
+  receita.clear();
+  processo_ativo = false;
 
   // Controle assíncrono: roda no core que NÃO executa o loop()
   const BaseType_t coreControle = (ARDUINO_RUNNING_CORE == 0) ? 1 : 0;
@@ -96,6 +98,7 @@ void setup() {
 
 void taskControle(void* param) {
   for (;;) {
+    aplicarReceitaPendente();        // troca de receita feita aqui, dentro da própria tarefa
     loop_controle(receita);
     vTaskDelay(pdMS_TO_TICKS(10));   // cede a CPU (substitui o antigo delay)
   }

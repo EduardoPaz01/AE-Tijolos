@@ -141,4 +141,17 @@ inline uint8_t estadoAtual = DESLIGADO;
 inline uint8_t estadoAnterior = 0;
 inline bool a = false;
 
+extern uint16_t ultimo_ciclo;
+extern uint16_t ciclo_atual;
+
+// ----- Estado do processo e entrega de receitas (definidos em controle.cpp) -----
+extern volatile bool processo_ativo;        // false = forno em repouso
+extern unsigned long long id_receita_ativa; // idReceita (banco) em execução
+
+// Servidor web (um core) deposita a receita; a tarefa de controle (outro core) a aplica
+void agendarReceita(std::vector<Ponto>& nova, unsigned long long idReceita,
+                    unsigned long long idEnsaio, const String& apiBase);
+void aplicarReceitaPendente();   // chamar a cada volta da tarefa, antes de loop_controle()
+void pararProcesso();            // desliga a resistência e encerra o processo
+
 #endif // CONTROLADOR_HPP
